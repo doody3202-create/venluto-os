@@ -101,8 +101,10 @@ export async function GET(request: Request) {
   previous.meetingsCompleted = Number(priorPipeline.meetings_completed);
 
   const peopleKey = `people_contacted_${range}`, emailsKey = `emails_sent_${range}`, uncontactedKey = `uncontacted_leads_${range}`, repliesKey = `replies_${range}`, positiveKey = `positive_replies_${range}`;
+  const plusOnly = Number(clientId) === 646;
   const campaigns = await sql`
-    SELECT ca.id,ca.name,ca.external_id,ca.provider,ca.metadata_json->>'status' status,
+    SELECT ca.id,ca.name,ca.external_id,ca.provider,(ca.metadata_json->>'lead_count')::int lead_count,
+      ca.metadata_json ? ${emailsKey} has_period,ca.metadata_json->>'status' status,
       COALESCE((ca.metadata_json->>${peopleKey})::int,COALESCE(SUM(dm.people_contacted),0)::int) contacted,
       COALESCE((ca.metadata_json->>${emailsKey})::int,COALESCE(SUM(dm.emails_sent),0)::int) emails_sent,
       COALESCE((ca.metadata_json->>${uncontactedKey})::int,COALESCE(SUM(dm.uncontacted_leads),0)::int) uncontacted,
@@ -153,7 +155,8 @@ export async function GET(request: Request) {
   };
   const [snapshot] = await sql`SELECT metrics_json,synced_at FROM campaign_analytics_snapshots WHERE client_id=${clientId} AND range_key=${range}`;
   let analyticsComplete = false;
-  if (snapshot?.metrics_json) {
+  if (plusOnly) analyticsComplete = campaigns.length > 0 && campaigns.every(row => row.provider === "plusvibe" && row.has_period);
+  else if (snapshot?.metrics_json) {
     const metrics = typeof snapshot.metrics_json === "string" ? JSON.parse(snapshot.metrics_json) : snapshot.metrics_json;
     analyticsComplete = metrics.analyticsComplete === true;
     // Smartlead is the source of truth for outbound volume and results. Never
@@ -183,12 +186,12 @@ export async function GET(request: Request) {
   // normal page polling stays fast while a broken or newly created workspace
   // repairs itself without an operator or a separate worker intervention.
   const missingOutbound = totals.peopleContacted === 0 && totals.emailsSent === 0;
-  if ((!analyticsComplete || missingOutbound) && (totals.opportunities > 0 || campaigns.length > 0)) {
+  if (!plusOnly && (!analyticsComplete || missingOutbound) && (totals.opportunities > 0 || campaigns.length > 0)) {
     void syncVenlutoSmartleadCampaigns(true, range, clientId).catch(error =>
       console.error("[Analytics self-heal] failed", { clientId, range, error }),
     );
   }
-  if (process.env.INSTANTLY_API_KEY) void syncInstantly(range, clientId).catch(error => console.error("[Instantly self-heal] failed", { clientId, range, error }));
+  if (!plusOnly && process.env.INSTANTLY_API_KEY) void syncInstantly(range, clientId).catch(error => console.error("[Instantly self-heal] failed", { clientId, range, error }));
   const rawInbox = await sql`
     SELECT * FROM (
       SELECT DISTINCT ON (r.prospect_id) r.id,r.prospect_id,r.body,r.sentiment,r.reply_category,r.received_at,
